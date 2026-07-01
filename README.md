@@ -111,84 +111,68 @@ docker compose stop          # 一時停止だけ（コンテナは残す）
 > 正解は **コンテナ内は `--host 0.0.0.0`**（全インターフェースで待ち受け）＋ **compose 側で `"127.0.0.1:8787:8787"`**（ホストのループバックだけに公開）。この2段構えで「ホストからは届く／LAN には出さない」を両立する。
 > 補足: `headroom-ai[all]`（記事）は ModernBERT/torch 等で重い。proxy 用途なら `[proxy]` で十分軽く済む。
 
+### 評価ウォークスルー: ちいかわアプリを作らせて測る
+
+Headroom は「過去の古いツール出力」を圧縮する設計なので、**単発リクエストでは効果ゼロ**（→ §4）。効果を見るには、ファイルを何度も読み書きする長めのセッションを proxy 経由で回す。ここでは **「ちいかわキャラクター図鑑アプリ」を Claude Code に作らせて測る**例を示す。
+
+**手順1: 計測をリセットして proxy 起動**
+```bash
+docker compose up --build -d
+docker compose exec headroom headroom savings --reset    # 削減台帳をまっさらに
+curl -s http://127.0.0.1:8787/stats > before.json         # 開始時点のスナップショット（任意）
+```
+
+**手順2: proxy 経由で Claude Code を起動し、ちいかわアプリを作らせる**
+```bash
+ANTHROPIC_BASE_URL=http://127.0.0.1:8787 claude
+```
+Claude に投げるプロンプト例（コピペ用）:
+> ちいかわのキャラクター図鑑アプリを作って。
+> - `chiikawa_data.json` にキャラ20体分のデータを持つ（名前 / よみ / 種族 / 性格 / 好きな食べ物 / 口ぐせ / 初登場話数 / 仲良し一覧 … と1体あたり10項目以上）
+> - `index.html` + `app.js` + `style.css` の3ファイル構成。検索ボックス・種族フィルタ・クリックで詳細モーダルを実装
+> - ブラウザで開いて動作確認し、崩れていたら直す。バグが出たら原因を調べて修正
+> - 最後に使い方 `README` を書く
+
+**なぜこの題材が評価に向くか**（＝圧縮が発火する条件を満たす）:
+| 発生するトラフィック | 効く圧縮 |
+|---|---|
+| 20体×10項目の**大きな JSON** | SmartCrusher（統計的配列圧縮） |
+| 3ファイル+の**コードを反復して読み書き** | AST（関数本体を省略）/ Read ツール出力圧縮 |
+| **動作確認 → 修正ループ**で過去のツール出力が古くなる | 直近保護が外れて圧縮が発火 |
+
+**手順3: 測る（作業が一段落したら）**
+```bash
+# サマリ（ホストから）
+curl -s http://127.0.0.1:8787/stats | python3 -c "
+import sys,json; s=json.load(sys.stdin); c=s['summary']['compression']
+print('圧縮リクエスト数:', c['requests_compressed'])
+print('平均圧縮率(%)   :', c['avg_compression_pct'])
+print('削減トークン合計:', c['total_tokens_removed'])
+print('手法別          :', s.get('compressions_by_strategy'))"
+
+# 期間レポート & 累積の実削減
+docker compose exec headroom headroom perf --hours 24
+docker compose exec headroom headroom savings
+```
+**成功の判定**: `compressions_by_strategy` に `smart_crusher` / `kompress` / AST 系が並び、`total_tokens_removed` が積み上がっていればOK。着地は **数%〜十数%** が現実的（記事の中央値4〜5%・平均11%と整合。図鑑の JSON が大きいほど伸びる）。
+
 ---
 
-## 3. 圧縮の計測・評価方法
+## 3. 圧縮の計測方法（代表的なものだけ）
 
-「どれだけ圧縮できたか」を確認する手段は複数ある。**目的別に使い分ける。**
-`headroom` サブコマンドはコンテナ内で動くため `docker compose exec headroom headroom ...` で叩く。`/stats` 系エンドポイントはホストから `curl` でよい。
+上のウォークスルーで使った3つが基本。`headroom` サブコマンドはコンテナ内で動くため `docker compose exec headroom headroom ...` で叩き、`/stats` はホストから `curl` でよい。
 
-### 方法A: `/stats` エンドポイント（リアルタイム・単発確認）
-proxy 稼働中に叩くと、その proxy が処理した分の累積が出る。
+| 方法 | コマンド | 用途 |
+|---|---|---|
+| **A. `/stats`** | `curl -s http://127.0.0.1:8787/stats` | 今この瞬間の累積を即確認（`summary.compression`） |
+| **B. `headroom perf`** | `docker compose exec headroom headroom perf --hours 24` | 期間で圧縮効果・キャッシュ率・推奨設定を集計 |
+| **C. `headroom savings`** | `docker compose exec headroom headroom savings` | 永続台帳から累積の実削減を表示（`--reset` でやり直し） |
 
-```bash
-curl -s http://127.0.0.1:8787/stats | python3 -c "
-import sys, json
-s = json.load(sys.stdin)
-c = s['summary']['compression']
-print('圧縮したリクエスト数 :', c['requests_compressed'])
-print('平均圧縮率(%)        :', c['avg_compression_pct'])
-print('最大圧縮率(%)        :', c['best_compression_pct'])
-print('削減トークン合計     :', c['total_tokens_removed'])
-print('手法別               :', s.get('compressions_by_strategy'))
-"
-```
-見るべき値: `requests_compressed` / `avg_compression_pct` / `total_tokens_removed` / `compressions_by_strategy`（SmartCrusher / kompress / AST 等の内訳）。
-
-### 方法B: `headroom perf`（ログ集計・レポート）
-コンテナ内 `/root/.headroom/logs/proxy.log` を集計して、圧縮効果・キャッシュヒット率・推奨設定まで出す。**期間で振り返るのに最適。**
-
-```bash
-docker compose exec headroom headroom perf                    # 直近 7 日
-docker compose exec headroom headroom perf --hours 24         # 直近 24 時間
-docker compose exec headroom headroom perf --format json      # 機械可読
-```
-
-### 方法C: `headroom savings`（累積の実削減）
-永続化された削減台帳（コンテナ内 `/root/.headroom/proxy_savings.json`）を表示。
-
-```bash
-docker compose exec headroom headroom savings          # 期間ごとの累積削減
-docker compose exec headroom headroom savings --json
-docker compose exec headroom headroom savings --reset  # 台帳リセット（計測やり直し）
-```
-
-### 方法D: A/B 比較（最も厳密）
-同じワークロードを **圧縮あり / なし** で流してトークン数を比較する。Headroom には passthrough モード（`--no-optimize`）がある。compose に「圧縮なし」サービスを 8788 で足す:
-
-```yaml
-  headroom-baseline:
-    build: .
-    command: ["headroom", "proxy", "--host", "0.0.0.0", "--port", "8787", "--no-optimize"]
-    ports:
-      - "127.0.0.1:8788:8787"
-    environment:
-      - HEADROOM_TELEMETRY=off
-```
-同一の実作業を 8787（圧縮あり）/ 8788（なし）経由でそれぞれ実施し、各 `/stats` の入力トークン数（`tokens.input` / `proxy_total_before_compression`）を突き合わせる。
-
-### 方法E: `headroom capture network-diff`（通信の実差分）
-直接接続時と Headroom MITM 時のキャプチャ（JSONL）を比較。**「本当に中身が縮んでいるか」を通信レベルで検証。**
-
-```bash
-docker compose exec headroom headroom capture network-diff <direct.jsonl> <headroom.jsonl>
-```
-
-### 方法F: `headroom audit-reads`（削減余地の事前見積り）
-既存の Claude Code トランスクリプトを解析し、「どこに圧縮の余地があるか」をチューニング前に見積もる。
-※ トランスクリプトはホスト側 `~/.claude/projects` にあるため、コンテナにマウントするか venv 版で実行するのが手軽。
-
-```bash
-# venv 版で実行する例（付録参照）:
-headroom audit-reads --path ~/.claude/projects --format json
-```
-
-### 方法G: `headroom dashboard`（GUI）
-proxy 稼働中にブラウザでダッシュボードを開く（URL を出してホストのブラウザで開く）。
-
-```bash
-docker compose exec headroom headroom dashboard --no-open   # URL を表示 → ホストのブラウザで開く
-```
+さらに厳密／詳細にやるなら:
+- **A/B 比較**: compose に `--no-optimize` の baseline サービスを 8788 で立て、同じ作業を両ポートで流してトークン数を突き合わせる（最も厳密）
+- **`headroom capture network-diff`**: 直接接続時と Headroom 経由のキャプチャ(JSONL)を通信レベルで差分
+- **`headroom audit-reads --path ~/.claude/projects`**: 既存トランスクリプトから「削減の余地」を事前見積り（チューニング前に）
+- **`headroom dashboard --no-open`**: URL を出してホストのブラウザで GUI 表示
 
 ---
 
