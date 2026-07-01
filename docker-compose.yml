@@ -1,0 +1,18 @@
+services:
+  headroom:
+    build: .
+    container_name: headroom-proxy
+    # "127.0.0.1:8787:8787" にすることでホストのループバックだけに公開（LAN へは出さない）
+    ports:
+      - "127.0.0.1:8787:8787"
+    environment:
+      - HEADROOM_TELEMETRY=off
+    # 永続データ（原文DB・削減台帳・ログ）をホスト側に置いて計測を跨いで残す場合はコメント解除
+    # volumes:
+    #   - ./headroom-data:/root/.headroom
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0) if urllib.request.urlopen('http://127.0.0.1:8787/health').status==200 else sys.exit(1)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
