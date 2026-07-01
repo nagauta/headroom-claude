@@ -35,6 +35,27 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8787 claude
 
 圧縮は非可逆（要約的）。原文は SQLite（コンテナ内 `/root/.headroom/ccr_store.db`）に保持され、必要時に `headroom_retrieve` で取り戻す二段構え。
 
+### 仕組みの補足（`ANTHROPIC_BASE_URL` の正体・認証・料金）
+
+Headroom への切り替えに使う `ANTHROPIC_BASE_URL` は Headroom 独自の裏技ではなく、**Anthropic が公式ドキュメントで案内している標準の仕組み**（LLM gateway 経由でつなぐための環境変数）。誤解しやすい点を整理する。
+
+- **`ANTHROPIC_BASE_URL` は「送信先」を変えるだけ** — どのモデルが応答するかは変えない。任意の中継サーバー（＝ここでは Headroom）にリクエストを向けるための変数。公式扱いなのは *この仕組み* であって、`127.0.0.1:8787` で動くプロキシ本体（Headroom）は当然サードパーティ。
+  - 公式Doc: [LLM gateway](https://code.claude.com/docs/en/llm-gateway) / [接続方法](https://code.claude.com/docs/en/llm-gateway-connect)
+
+- **認証は base URL では切り替わらない。決め手は「gateway クレデンシャルを併設したか」**：
+
+  | 設定 | 使われる認証 | 課金・使用制限 |
+  |---|---|---|
+  | `ANTHROPIC_BASE_URL` **だけ** | 保存済みの claude.ai ログイン（サブスク OAuth）のまま | サブスク側の枠が適用 |
+  | `ANTHROPIC_BASE_URL` + `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_API_KEY` | API キー / トークン認証に切替 | API 従量課金 |
+  | Bedrock / Vertex / Foundry 経由 | 各クラウドの認証（IAM 等） | クラウド側の請求 |
+
+  → 「base URL を変えると自動で API キーモードになる」「ヘッダーが *Claude API* に変わる」といった説明は**不正確**。実際に `/status` の Status タブに出るのは `Anthropic base URL` 行と、クレデンシャル併設時の `Auth token` / `API key` 行、サブスク継続時の `Login method` 行。本検証のように base URL だけ向ける使い方なら**サブスク認証のまま**。
+
+- **料金を左右するのは「最終的にどの契約・どのモデルで処理されたか」**。Headroom を挟むこと自体は課金方式を変えない（上表の通り認証で決まる）。Headroom の効果は *課金単価* ではなく *送るトークン量を減らす* ことでコストを下げる方向（実削減は中央値 4〜5%、§4 参照）。
+
+- **`claude -p`（非対話モード）とは別軸**。`-p` は「対話せず1回実行して終了する実行スタイル」の話で、送信先や認証・料金には無関係。組み合わせも可（`ANTHROPIC_BASE_URL=... claude -p "..."`）。
+
 ---
 
 ## 2. セットアップ手順（Docker Compose）
